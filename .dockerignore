@@ -1,0 +1,12 @@
+.git
+.venv*
+build*
+reports
+**/__pycache__
+.pytest_cache
+.ruff_cache
+vcpkg_installed
+.tools
+interview-prep
+python/halt/generated/*
+!python/halt/generated/__init__.py

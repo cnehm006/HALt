@@ -128,6 +128,8 @@ The six injectable faults are sensor failure, communication timeout, over-temper
 
 ## Checks and CI
 
+CI also tests the pipeline diagnosis tools and a Docker image. Failed wrapped stages retain raw logs, matching error lines, and suggested checks. A manual delivery workflow publishes the tested container to GHCR after validation. See [build diagnosis and delivery](docs/pipelines.md) for commands, release gates, and limitations.
+
 ```bash
 python scripts/check_quality.py
 cmake -S . -B build-tidy -DHALT_TIDY=ON

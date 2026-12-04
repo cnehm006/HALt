@@ -2,6 +2,8 @@ name: Build and validate
 on:
   push:
   pull_request:
+  workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -11,38 +13,60 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements*.txt
       - name: Python dependencies
         run: python -m pip install -r requirements-web.txt
+      - name: Pipeline tooling tests
+        run: python -m pytest tests/tooling -v --junitxml=reports/tooling-junit.xml
       - name: Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev libgtest-dev clang-format clang-tidy
       - name: Linux build and test
         if: runner.os == 'Linux'
-        run: bash scripts/test.sh
+        run: python scripts/ci_step.py linux-tests -- bash scripts/test.sh
       - name: Linux quality
         if: runner.os == 'Linux'
         run: |
-          python scripts/check_quality.py
+          python scripts/ci_step.py quality -- python scripts/check_quality.py
           cmake -S . -B build-tidy -DHALT_TIDY=ON
           cmake --build build-tidy --parallel 2
+      - name: Pinned vcpkg checkout
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v5
+        with:
+          repository: microsoft/vcpkg
+          ref: 693ddcaf46f18fa9db0ace1ff4a1b764630fc626
+          path: .tools/vcpkg
+      - name: Windows dependency cache
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: .tools/vcpkg-cache
+          key: vcpkg-windows-2022-693ddcaf-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}
       - name: Windows configure with vcpkg
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+          & ./.tools/vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force .tools/vcpkg-cache | Out-Null
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$PWD/.tools/vcpkg-cache,readwrite"
+          $env:VCPKG_MAX_CONCURRENCY = '4'
+          python scripts/ci_step.py windows-configure -- cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$PWD/.tools/vcpkg/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets" -DVCPKG_TARGET_TRIPLET=x64-windows-release -DVCPKG_HOST_TRIPLET=x64-windows-release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Windows build and test
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/test.ps1
+        run: python scripts/ci_step.py windows-tests -- pwsh -NoProfile -File scripts/test.ps1
       - name: Web API and validation runner integration
-        run: python -m pytest tests/web -v --junitxml=reports/web-junit.xml
+        run: python scripts/ci_step.py web-tests -- python -m pytest tests/web -v --junitxml=reports/web-junit.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -52,10 +76,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - run: sudo apt-get update && sudo apt-get install -y clang cmake libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev libgtest-dev
       - run: python -m pip install -r requirements-dev.txt
       - name: Sanitized build and system tests
@@ -67,9 +93,25 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           bash scripts/build.sh -DHALT_SANITIZERS=ON
-          bash scripts/test.sh
+          python scripts/ci_step.py sanitizer-tests -- bash scripts/test.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: sanitizers
           path: reports/
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build image
+        run: docker build --label org.opencontainers.image.revision="$GITHUB_SHA" -t halt:ci .
+      - name: Check console startup and run integration tests in the image
+        run: bash scripts/container_check.sh halt:ci
+      - name: Save tested image
+        run: docker save halt:ci | gzip > halt-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halt-image
+          path: halt-image.tar.gz
+          retention-days: 3
